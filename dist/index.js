@@ -19,15 +19,21 @@ function resolveAwsCredentials(accessKeyIdInput, secretAccessKeyInput) {
         // AWS_SESSION_TOKEN, if present, is also picked up automatically by the CLI.
         return;
     }
-    const missing = [];
-    if (!accessKeyIdInput && !process.env.AWS_ACCESS_KEY_ID) {
-        missing.push("AWS_ACCESS_KEY_ID");
-    }
-    if (!secretAccessKeyInput && !process.env.AWS_SECRET_ACCESS_KEY) {
-        missing.push("AWS_SECRET_ACCESS_KEY");
-    }
-    throw new Error(`AWS credentials not found (missing ${missing.join(" and ")}). Either provide awsAccessKeyId/awsSecretAccessKey inputs ` +
-        "or configure environment credentials (e.g. using aws-actions/configure-aws-credentials).");
+    const found = [];
+    if (accessKeyIdInput)
+        found.push("awsAccessKeyId input");
+    if (secretAccessKeyInput)
+        found.push("awsSecretAccessKey input");
+    if (process.env.AWS_ACCESS_KEY_ID)
+        found.push("AWS_ACCESS_KEY_ID env var");
+    if (process.env.AWS_SECRET_ACCESS_KEY)
+        found.push("AWS_SECRET_ACCESS_KEY env var");
+    const foundMsg = found.length > 0
+        ? `Found: ${found.join(", ")}. `
+        : "";
+    throw new Error(`${foundMsg}Both an access key ID and secret access key are required. ` +
+        "Provide awsAccessKeyId/awsSecretAccessKey inputs or configure environment credentials " +
+        "(e.g. using aws-actions/configure-aws-credentials).");
 }
 
 
@@ -251,7 +257,11 @@ function run() {
                 core.info(`Deployment log URL: ${logUrl}`);
                 if (deploymentId && octokit) {
                     yield octokit.rest.repos.createDeploymentStatus(Object.assign(Object.assign({ owner,
-                        repo, deployment_id: deploymentId, state: "success" }, (logUrl && { environment_url: logUrl, log_url: logUrl })), { description: "Deployment finished successfully" }));
+                        repo, deployment_id: deploymentId, state: "success" }, (logUrl && { environment_url: logUrl, log_url: logUrl })), { 
+                        // All branches share one environment, and by default GitHub marks the environment's earlier
+                        // deployments inactive when a new one succeeds. But every branch and version has its own
+                        // URL that stays up, so the other deployments are still active.
+                        auto_inactive: false, description: "Deployment finished successfully" }));
                 }
             }
         }

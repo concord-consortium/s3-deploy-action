@@ -129,6 +129,10 @@ async function run(): Promise<void> {
           deployment_id: deploymentId,
           state: "success",
           ...(logUrl && { environment_url: logUrl, log_url: logUrl }),
+          // All branches share one environment, and by default GitHub marks the environment's earlier
+          // deployments inactive when a new one succeeds. But every branch and version has its own
+          // URL that stays up, so the other deployments are still active.
+          auto_inactive: false,
           description: "Deployment finished successfully"
         });
       }
