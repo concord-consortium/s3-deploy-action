@@ -31,6 +31,10 @@ jest.mock("@actions/github", () => ({
 import { s3Update } from "./s3-update";
 import * as process from "process";
 import * as childProcess from "child_process";
+import * as fs from "fs";
+import * as http from "http";
+import { AddressInfo } from "net";
+import * as os from "os";
 import * as path from "path";
 import * as exec from "@actions/exec";
 
@@ -271,6 +275,65 @@ function testActionOutput(
   }
 }
 
+interface ApiRequest {
+  method?: string;
+  url?: string;
+  body: Record<string, unknown>;
+}
+
+// Run the action with a GitHub token, against a local server standing in for the GitHub API and
+// a stub aws command that always succeeds. Returns the requests made to the GitHub API.
+// NODE_ENV can't be "test" here because then the action skips its GitHub API calls.
+async function runWithFakeGitHub(
+  actionJSPath: string,
+  environment: Record<string, string>
+): Promise<ApiRequest[]> {
+  const requests: ApiRequest[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => body += chunk);
+    req.on("end", () => {
+      requests.push({ method: req.method, url: req.url, body: JSON.parse(body) });
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: 12345 }));
+    });
+  });
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "s3-deploy-action-"));
+
+  try {
+    fs.writeFileSync(path.join(binDir, "aws"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    const env = {
+      PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+      GITHUB_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      GITHUB_REPOSITORY: "concord-consortium/s3-deploy-action",
+      INPUT_GITHUBTOKEN: "test-token",
+      INPUT_BUILD: "echo no build",
+      INPUT_BUCKET: "test-bucket",
+      INPUT_PREFIX: "fake-app",
+      INPUT_AWSACCESSKEYID: "test-key-id",
+      INPUT_AWSSECRETACCESSKEY: "test-secret-key",
+      ...environment
+    };
+    // This has to be asynchronous so the server above can respond while the action runs
+    await new Promise<void>((resolve, reject) => {
+      childProcess.execFile(process.execPath, [actionJSPath], { env }, (error, stdout) => {
+        if (error) {
+          reject(new Error(`Error running command: ${error.message}\n${stdout}`));
+        } else {
+          resolve();
+        }
+      });
+    });
+  } finally {
+    server.close();
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+
+  return requests;
+}
+
 // This test runs against the built version of the code so you need to run
 // `npm run build` and `npm run package` first
 describe("built actions run using env / stdout protocol", () => {
@@ -301,6 +364,34 @@ describe("built actions run using env / stdout protocol", () => {
           GITHUB_HEAD_REF: "test-branch2",
         },
         "branch/test-branch2");
+    });
+
+    test("a successful deployment leaves the deployments of other branches active", async () => {
+      const requests = await runWithFakeGitHub(indexPath, {
+        GITHUB_REF: "refs/heads/test-branch",
+        INPUT_DEPLOYRUNURL: "https://example.com/__deployPath__/",
+      });
+
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/repos/concord-consortium/s3-deploy-action/deployments",
+          body: expect.objectContaining({
+            ref: "refs/heads/test-branch",
+            environment: "development"
+          })
+        },
+        {
+          method: "POST",
+          url: "/repos/concord-consortium/s3-deploy-action/deployments/12345/statuses",
+          body: expect.objectContaining({
+            state: "success",
+            environment_url: "https://example.com/branch/test-branch/",
+            // GitHub defaults this to true, which deactivates every other branch's deployment
+            auto_inactive: false
+          })
+        }
+      ]);
     });
   });
 
